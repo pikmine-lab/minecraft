@@ -1,0 +1,274 @@
+# Creative build server: where the map of another Minecraft server gets built.
+#
+# Like the Space Engineers server and unlike the shared services in the infra
+# repository, this one publishes a port: players connect over the Minecraft
+# protocol, which is not HTTP, so Traefik cannot route it by hostname and there
+# is no TLS to terminate. Reached at build.mc.payangar.dev through an A record
+# and an SRV record that carries the port, so nobody has to type it.
+#
+# Two names, and the reason is a firewall rule rather than taste. The host has a
+# `CF-GATE` iptables chain that DROPs ports 80 and 443 from any address outside
+# Cloudflare's ranges. So the game name has to be DNS only (Cloudflare cannot
+# proxy the game protocol anyway), and it can therefore serve no HTTP at all:
+# neither a visitor nor a Let's Encrypt HTTP-01 challenge would get through.
+# BlueMap gets its own proxied name instead, build-map.payangar.dev, which
+# reaches Traefik the same way every other service on this host does.
+#
+# Axiom is the reason this server exists. The same jar is the client mod and the
+# server component: `AxiomServer` checks for `EnvType.SERVER` and registers on
+# Fabric's server tick events, so a dedicated Fabric server is a supported
+# target and AxiomPaperPlugin is only the Paper flavour of the same thing.
+# Two consequences worth knowing before wondering why it does nothing:
+#   - a player must be op, or hold the `axiom.*` permission nodes through a
+#     permissions mod, otherwise Axiom stays inert for them;
+#   - multiplayer use is gated on Axiom's side. The first connection grants an
+#     automatic 30 day whitelist, renewed for 90 days on request in the Axiom
+#     Discord. That check is per player account, against axiom.moulberry.com,
+#     and nothing here can substitute for it.
+
+services:
+  minecraft:
+    image: itzg/minecraft-server:2026.8.2-java21
+    restart: unless-stopped
+
+    # The server reads commands from its console. Without a TTY the wrapper has
+    # no console to attach to and `mc-send-to-console` has nowhere to write.
+    tty: true
+    stdin_open: true
+
+    depends_on:
+      config-init:
+        condition: service_completed_successfully
+
+    environment:
+      EULA: "TRUE"
+
+      TYPE: FABRIC
+      VERSION: "1.21.1"
+      # Pinned rather than latest: 0.19.4 exists but is not marked stable.
+      FABRIC_LOADER_VERSION: "0.19.3"
+
+      # Pinned by Modrinth *version id*, not by version number. Several releases
+      # share the number 5.4.2 across Minecraft versions, and a number would let
+      # the resolver pick a jar built for another one.
+      MODRINTH_PROJECTS: |-
+        fabric-api:Nlt8gI9z
+        axiom:BzK22yyR
+        dbtools:WS2CVDi6
+        effortless:ngJJMR0I
+        distanthorizons:ZpKb4kZp
+        bluemap:Dr2hvJBc
+        lithium:N08Z8wog
+        ferrite-core:sOzRw3CG
+        krypton:Acz3ttTp
+      # Everything above is pinned and every real dependency is already in the
+      # list. Resolving them would silently add unpinned jars.
+      #
+      # Pinning by id also sidesteps the release-channel filter: Distant
+      # Horizons has published nothing but betas for 1.21.1 (20 of them, plus
+      # two alphas, no stable), which the default `release` filter would skip
+      # entirely. That is the project's normal release cadence, not a warning
+      # sign, but it is the reason the version below is a beta.
+      MODRINTH_DOWNLOAD_DEPENDENCIES: none
+
+      # Flat, no structures, peaceful, creative: a blank canvas.
+      # Layers stack upward from y=-64, so bedrock is at -64, dirt at -63 and
+      # -62, grass at -61, and a player stands at y=-60. That leaves the whole
+      # height above free to build in.
+      LEVEL: build
+      LEVEL_TYPE: FLAT
+      GENERATOR_SETTINGS: '{"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains"}'
+      GENERATE_STRUCTURES: "false"
+      DIFFICULTY: peaceful
+      MODE: creative
+      ALLOW_NETHER: "false"
+      # Peaceful already removes hostile mobs; these two stop passive ones from
+      # wandering into a build and from being counted every tick.
+      SPAWN_ANIMALS: "false"
+      SPAWN_NPCS: "false"
+      # Non-zero spawn protection would make the area around spawn read-only for
+      # anyone but an operator, which is the opposite of the point here.
+      SPAWN_PROTECTION: "0"
+
+      MAX_PLAYERS: "10"
+      # Build work means looking at large structures, so view distance is worth
+      # paying for. Simulation is not: nothing needs to tick at range in a
+      # creative world with no mobs and no redstone farms.
+      VIEW_DISTANCE: "16"
+      SIMULATION_DISTANCE: "6"
+      MOTD: "§bPikmine §8| §fServeur de build §8(Axiom)"
+
+      # Injected by the provisioner from .env, which is git-ignored because
+      # this repository is public. This image enables RCON by default *with the
+      # password "minecraft"*, and since BlueMap puts this container on
+      # dokploy-network, port 25575 is reachable by every other project on the
+      # overlay. This value is what closes that.
+      RCON_PASSWORD: ${RCON_PASSWORD}
+
+      # Who may connect at all: the operators plus any declared visitor, merged
+      # by the provisioner. Without this the server is open to anyone who finds
+      # the address, and since the mode is creative, a stranger can flatten the
+      # build. SYNCHRONIZE rather than a merge, so removing someone from .env
+      # actually removes them instead of leaving a file nobody prunes.
+      WHITELIST: ${MINECRAFT_WHITELIST}
+      EXISTING_WHITELIST_FILE: SYNCHRONIZE
+      # Applies a whitelist change immediately, disconnecting anyone no longer
+      # on it, instead of waiting for the next restart.
+      ENFORCE_WHITELIST: "true"
+
+      # Operators, comma separated. Axiom falls back to the op check when no
+      # permissions mod is installed, so this list is what grants access to the
+      # only mod that matters here.
+      OPS: ${MINECRAFT_OPS}
+
+      # Re-applied on every start, which is what keeps them declarative: a
+      # gamerule set by hand in game would be silently reverted here.
+      RCON_CMDS_STARTUP: |-
+        gamerule doDaylightCycle false
+        gamerule doWeatherCycle false
+        gamerule doMobSpawning false
+        gamerule doFireTick false
+        gamerule doTileDrops false
+        gamerule keepInventory true
+        gamerule announceAdvancements false
+        gamerule randomTickSpeed 0
+        time set noon
+        weather clear
+
+      # Aikar's flags: the G1 tuning the Minecraft server community settled on.
+      # Worth it here because Axiom allocates hard in bursts when a large paste
+      # or selection is dispatched.
+      USE_AIKAR_FLAGS: "true"
+      MEMORY: 6G
+
+      TZ: Europe/Paris
+
+    ports:
+      # Game traffic. BlueMap's own port (8100) is deliberately not published:
+      # Traefik reaches it over dokploy-network and terminates TLS.
+      - "25565:25565/tcp"
+
+    volumes:
+      # The world being built. This is the one thing here that nothing can
+      # rebuild: mods and the server jar are downloads, this is not.
+      - mc-data:/data
+
+    networks:
+      dokploy-network:
+        # Explicit alias: Dokploy suffixes the compose project with a random
+        # string, so nothing should depend on the generated container name.
+        aliases:
+          - minecraft-build
+
+    # BlueMap's web map, published through Traefik. Labels rather than a
+    # Dokploy domain: Traefik's docker provider watches this network already, so
+    # the whole route lives in the file that describes the service.
+    #
+    # Open, no authentication in front. The map shows a build in progress and
+    # nothing else: no account, no player position when nobody is connected,
+    # and no way to act on the world from it.
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: dokploy-network
+      traefik.http.routers.mc-build-map.rule: "Host(`build-map.payangar.dev`)"
+      traefik.http.routers.mc-build-map.entrypoints: websecure
+      traefik.http.routers.mc-build-map.tls.certresolver: letsencrypt
+      traefik.http.services.mc-build-map.loadbalancer.server.port: "8100"
+
+    # Ceiling above the 6G heap: the JVM also needs metaspace, GC structures and
+    # the memory-mapped region files, and BlueMap renders in its own threads.
+    # A leak becomes one restart instead of an out-of-memory kill hitting Ollama
+    # or Postgres.
+    mem_limit: 9g
+
+    # Minecraft saves the world on shutdown, and a flat world edited with Axiom
+    # can hold a lot of dirty chunks. This is a ceiling, not a delay: the wrapper
+    # stops as soon as the save completes.
+    stop_grace_period: 120s
+
+    healthcheck:
+      test: ["CMD", "mc-health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      # First boot downloads the Fabric loader and seven mods, then BlueMap
+      # fetches the vanilla client to extract textures, before the world even
+      # exists.
+      start_period: 600s
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # Writes the mod configuration that has to exist before the server reads it.
+  # Runs to completion first, on every start, so these settings stay part of the
+  # description instead of becoming edits someone made once and forgot.
+  config-init:
+    image: alpine:3.22
+    restart: "no"
+    volumes:
+      - mc-data:/data
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        # Both the directory and its parent, owned by the server's uid. The
+        # image runs as 1000 and writes its own files under /data/config:
+        # FerriteCore alone dies on AccessDeniedException if this one-shot
+        # leaves /data/config owned by root, and it takes the server down with
+        # it. Applied on every run, not just on first creation, so an already
+        # broken volume is repaired rather than kept.
+        install -d -o 1000 -g 1000 /data/config /data/config/bluemap
+
+        # BlueMap refuses to start until it has been told, in its own config,
+        # that downloading the official Minecraft client to extract textures is
+        # acceptable. It writes that file itself on first boot with the flag set
+        # to false, so the server would come up once, fail to render, and need a
+        # hand-edited file. Only the keys we actually mean: BlueMap falls back to
+        # its own default for anything absent, so this stays a statement of
+        # intent and not a copy of an upstream file that would drift.
+        if [ ! -f /data/config/bluemap/core.conf ]; then
+          printf '%s\n' 'accept-download: true' 'metrics: false' 'render-thread-count: -8' > /data/config/bluemap/core.conf
+          echo "wrote core.conf"
+        else
+          echo "core.conf already present, left alone"
+        fi
+
+        # Distant Horizons generates LODs outside the vanilla render distance,
+        # and its default mode (FEATURES) actively generates chunks to do it.
+        # On a build server that is wasted work: what matters is seeing what was
+        # built, not a horizon of procedurally generated flatland. It cost about
+        # a gigabyte of resident memory and a core of CPU on this host.
+        #
+        # `enableServerGeneration` goes with it: its own comment says it only
+        # works when distant generation is on, so leaving it true would just
+        # invite clients to send generation requests that go nowhere.
+        #
+        # `enableRealTimeUpdates` is deliberately left alone. That is what still
+        # pushes LODs of chunks the server actually has, which is the part worth
+        # keeping.
+        #
+        # Patched rather than written: unlike BlueMap, this file is generated by
+        # the mod and has no usable partial form. It therefore does not exist on
+        # the very first boot of a fresh volume, where generation runs once until
+        # the next restart.
+        # Path written out rather than held in a variable: a `$` in a compose
+        # command has to be escaped as `$$`, and that is a silent trap when the
+        # file is edited later.
+        if [ -f /data/config/DistantHorizons.toml ]; then
+          sed -i -E 's/^([[:space:]]*)enableDistantGeneration[[:space:]]*=.*/\1enableDistantGeneration = false/' /data/config/DistantHorizons.toml
+          sed -i -E 's/^([[:space:]]*)enableServerGeneration[[:space:]]*=.*/\1enableServerGeneration = false/' /data/config/DistantHorizons.toml
+          echo "disabled Distant Horizons generation"
+        else
+          echo "DistantHorizons.toml not created yet, will be patched on the next start"
+        fi
+
+        chown -R 1000:1000 /data/config
+
+volumes:
+  mc-data:
+
+networks:
+  dokploy-network:
+    external: true
